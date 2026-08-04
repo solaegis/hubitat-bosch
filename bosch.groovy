@@ -91,12 +91,13 @@ import groovy.transform.Field
 @Field static final List FRIDGE_TYPES = ["FridgeFreezer", "Refrigerator", "Freezer", "WineCooler"]
 
 @Field static final String KEY_TEMPERATURE_UNIT = "BSH.Common.Setting.TemperatureUnit"
+@Field static final String KEY_DOOR_STATE        = "BSH.Common.Status.DoorState"
 
 // ---------------------------------------------------------------------------------------------------------------------
 // KEY_MAP is the single source of truth mapping a Home Connect key to a Hubitat attribute name and how to
 // normalise its value. Discovery, the SSE dispatcher and the write path all read from this one table, so they
-// cannot drift apart from each other. ATTR_TO_KEY is its inverse, built once below, so write commands can look a
-// key up by attribute name instead of duplicating the literal string a second time.
+// cannot drift apart from each other. ATTR_TO_KEY_CACHE is its inverse, built lazily by attrToKeyMap() so
+// write commands can look a key up by attribute name without duplicating the literal string a second time.
 //
 // kind:
 //   door     - status, dual-namespace enum (Refrigeration.Common.EnumType.Door.States.* or legacy
@@ -121,6 +122,7 @@ import groovy.transform.Field
     "Refrigeration.Common.Status.Door.ChillerRight":  [attr: "doorChillerRight",  kind: "door"],
     "Refrigeration.Common.Status.Door.FlexCompartment": [attr: "doorFlexCompartment", kind: "door"],
     "Refrigeration.Common.Status.Door.WineCompartment": [attr: "doorWineCompartment", kind: "door"],
+    "BSH.Common.Status.DoorState":                    [attr: "doorState",         kind: "door"],
 
     "Refrigeration.FridgeFreezer.Setting.SetpointTemperatureRefrigerator": [attr: "setpointRefrigerator", kind: "number", writable: true],
     "Refrigeration.FridgeFreezer.Setting.SetpointTemperatureFreezer":     [attr: "setpointFreezer",       kind: "number", writable: true],
@@ -140,7 +142,7 @@ import groovy.transform.Field
     "Refrigeration.Common.Setting.FreshMode":            [attr: "freshMode",        kind: "onoff", writable: true],
     "Refrigeration.Common.Setting.Dispenser.Enabled":    [attr: "dispenserEnabled", kind: "onoff", writable: true],
     "BSH.Common.Setting.ChildLock":     [attr: "childLock",        kind: "onoff",  writable: true],
-    (KEY_TEMPERATURE_UNIT):            [attr: "temperatureUnit",  kind: "tempUnit", writable: true],
+    "BSH.Common.Setting.TemperatureUnit": [attr: "temperatureUnit",  kind: "tempUnit", writable: true],
     "BSH.Common.Setting.PowerState":   [attr: "powerState",       kind: "string", writable: false],
 
     "Refrigeration.Common.Setting.Light.Internal.Power":      [attr: "internalLightPower",      kind: "onoff",  writable: true],
@@ -166,14 +168,15 @@ import groovy.transform.Field
     "BSH.Common.Status.LocalControlActive":        [attr: "localControlActive",        kind: "bool"]
 ]
 
-@Field static final Map ATTR_TO_KEY = KEY_MAP.collectEntries { k, v -> [(v.attr): k] }
+// Built lazily via attrToKeyMap(): Hubitat rejects cross-references between @Field static symbols in
+// static initializers (same class of failure as using KEY_TEMPERATURE_UNIT as a KEY_MAP key above).
+@Field static Map ATTR_TO_KEY_CACHE
 
 metadata {
     definition (name: "Bosch Home Connect Fridge Freezer", namespace: "solaegis", author: "solaegis") {
 
         capability "Initialize"
         capability "Refresh"
-        capability "Configure"
         capability "Actuator"
         capability "Sensor"
         capability "ContactSensor"
@@ -196,6 +199,7 @@ metadata {
         attribute "applianceType",               "string"
 
         attribute "contact",                     "enum",   ["open", "closed"]
+        attribute "doorState",                   "enum",   ["open", "closed", "unknown"]
         attribute "doorRefrigerator",            "enum",   ["open", "closed", "unknown"]
         attribute "doorRefrigerator2",           "enum",   ["open", "closed", "unknown"]
         attribute "doorRefrigerator3",           "enum",   ["open", "closed", "unknown"]
@@ -267,6 +271,7 @@ metadata {
         command "clearCredentials"
 
         command "listAppliances"
+        command "configure"
         command "refreshConstraints"
 
         command "connectStream"
@@ -937,13 +942,15 @@ private void applyItem(Map item) {
             String doorState = enumTail(item.value as String)
             String mapped
             if (doorState == "Open") mapped = "open"
-            else if (doorState == "Closed") mapped = "closed"
+            else if (doorState == "Closed" || doorState == "Locked") mapped = "closed"
             else {
                 mapped = "unknown"
                 log.warn "Unrecognised door state for ${key}: ${item.value}"
             }
             updateAttr(attr, mapped)
-            if (key == primaryDoorKey()) updateAttr("contact", mapped == "open" ? "open" : "closed")
+            if (key == primaryDoorKey() || key == KEY_DOOR_STATE) {
+                updateAttr("contact", mapped == "open" ? "open" : "closed")
+            }
             break
 
         case "onoff":
@@ -991,12 +998,19 @@ private String primaryDoorKey() {
     return "Refrigeration.Common.Status.Door.${door}"
 }
 
-/** Reverse-looks-up a Home Connect key from a Hubitat attribute name via ATTR_TO_KEY, so write commands never
+/** Reverse-looks-up a Home Connect key from a Hubitat attribute name via attrToKeyMap(), so write commands never
  *  duplicate the literal key strings already defined in KEY_MAP. */
 private String attrKey(String attrName) {
-    String key = ATTR_TO_KEY[attrName]
+    String key = attrToKeyMap()[attrName]
     if (!key) log.error "No Home Connect key mapped for attribute '${attrName}' - this is a driver bug"
     return key
+}
+
+private static Map attrToKeyMap() {
+    if (!ATTR_TO_KEY_CACHE) {
+        ATTR_TO_KEY_CACHE = KEY_MAP.collectEntries { k, v -> [(v.attr): k] }
+    }
+    return ATTR_TO_KEY_CACHE
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
