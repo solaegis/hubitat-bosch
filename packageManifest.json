@@ -1,10 +1,10 @@
 {
   "packageName": "Bosch Home Connect Fridge Freezer Driver",
   "author": "solaegis",
-  "version": "0.9.0",
+  "version": "1.0.0",
   "minimumHEVersion": "2.2.8",
   "dateReleased": "2026-08-04",
-  "releaseNotes": "Initial release. OAuth2 Device Flow pairing, SSE-primary live state, hybrid key discovery, self-imposed API request budget.",
+  "releaseNotes": "First stable release. Hubitat compile fixes, configure command, legacy BSH.Common.Status.DoorState door mapping.",
   "apps": [],
   "drivers": [
     {

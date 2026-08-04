@@ -30,10 +30,14 @@
 *
 ***********************************************************************************************************************/
 
-public static String version()      {  return "v0.9.0"  }
+public static String version()      {  return "v1.0.0"  }
 
 /***********************************************************************************************************************
 *
+*   08/04/2026: 1.0.0  - First stable release.
+*                      * Fix Hubitat static-scope compile errors in KEY_MAP and ATTR_TO_KEY initialisation.
+*                      * Replace invalid Configure capability with configure command.
+*                      * Map legacy BSH.Common.Status.DoorState to doorState and contact attributes.
 *   08/04/2026: 0.9.0  - Initial release.
 *                      * OAuth2 Device Flow pairing (startPairing/checkPairing), no redirect URI required.
 *                      * Token refresh at 80% of lifetime, with rotation persistence and a one-generation fallback.
