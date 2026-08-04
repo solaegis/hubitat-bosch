@@ -1,0 +1,18 @@
+{
+  "packageName": "Bosch Home Connect Fridge Freezer Driver",
+  "author": "solaegis",
+  "version": "0.9.0",
+  "minimumHEVersion": "2.2.8",
+  "dateReleased": "2026-08-04",
+  "releaseNotes": "Initial release. OAuth2 Device Flow pairing, SSE-primary live state, hybrid key discovery, self-imposed API request budget.",
+  "apps": [],
+  "drivers": [
+    {
+      "id": "b7a1f6e2-9c3d-4e58-8a2f-1d6c4f9b0e77",
+      "name": "Bosch Home Connect Fridge Freezer",
+      "namespace": "solaegis",
+      "location": "https://raw.githubusercontent.com/solaegis/hubitat-bosch/main/bosch.groovy",
+      "required": true
+    }
+  ]
+}
