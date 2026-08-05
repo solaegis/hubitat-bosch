@@ -30,10 +30,15 @@
 *
 ***********************************************************************************************************************/
 
-public static String version()      {  return "v1.0.0"  }
+public static String version()      {  return "v1.0.1"  }
 
 /***********************************************************************************************************************
 *
+*   08/04/2026: 1.0.1  - Stop burning the daily API budget on preference saves and stream flaps.
+*                      * Skip stream reconnect when already healthy on initialize().
+*                      * Do not reset the daily stream-reconnect counter on every START event.
+*                      * Gate connectStream() on the daily request budget; debounce reconcile after stream events.
+*                      * Stop constraint discovery when the budget is exhausted instead of log-spamming.
 *   08/04/2026: 1.0.0  - First stable release.
 *                      * Fix Hubitat static-scope compile errors in KEY_MAP and ATTR_TO_KEY initialisation.
 *                      * Replace invalid Configure capability with configure command.
@@ -401,10 +406,19 @@ void initialize() {
     }
 
     updateAttr("authStatus", "authorized")
-    if (streamEnabled) connectStream()
+    if (streamEnabled) {
+        // Every preference save used to tear down and reopen the stream (+1 request) even when it was healthy.
+        if (streamStatusIsHealthy()) {
+            logDebug "Stream already connected - skipping reconnect on initialize()"
+        }
+        else {
+            connectStream()
+        }
+    }
     else armFallbackPolling()
 
-    runIn(5, "reconcile")
+    // Reconcile only when stale - saving preferences repeatedly during setup was costing 2 requests per save.
+    runIn(5, "reconcileIfDue", [data: [minMinutes: 30, reason: "initialize"]])
 }
 
 void logsOff() {
@@ -438,6 +452,23 @@ void reconcile() {
 
     state.lastReconcileMs = now()
     updateAttr("lastPoll", nowTimestamp())
+}
+
+/** Reconcile only when the last one is older than minMinutes. Stream START/CONNECTED and initialize() use this
+ *  so a flapping connection cannot generate hundreds of paired GETs in an hour. refresh() still calls reconcile()
+ *  directly when the user explicitly asks for a resync. */
+void reconcileIfDue(Map data = [:]) {
+    if (!requireAuthorized()) return
+    if (!state.haId) return
+
+    Integer minMinutes = (data?.minMinutes ?: 15) as Integer
+    String reason = data?.reason ?: "scheduled"
+    Long lastMs = (state.lastReconcileMs ?: 0) as Long
+    if (lastMs && (now() - lastMs) < (minMinutes * 60000L)) {
+        logDebug "reconcile skipped (${reason}) - last run ${((now() - lastMs) / 60000) as Integer}m ago"
+        return
+    }
+    reconcile()
 }
 
 /** Degraded-mode fallback. Self-disarms once the stream is healthy again - streamWatchdog's periodic reconcile
@@ -762,6 +793,14 @@ void configure() {
 }
 
 private void runDiscovery() {
+    Integer budget = (dailyRequestBudget ?: 800) as Integer
+    Integer remaining = budget - currentRequestCount()
+    if (remaining < 5) {
+        log.error "Discovery refused - only ${remaining} API requests remain today (budget ${budget}). " +
+                   "The counter resets at UTC midnight, or raise 'Daily API request cap' if you accept the risk."
+        return
+    }
+
     Map applianceResp = apiCall("GET", "/homeappliances")
     if (!applianceResp.ok) {
         log.error "Discovery failed listing appliances: ${applianceResp.error ?: 'HTTP ' + applianceResp.status}"
@@ -817,6 +856,12 @@ void discoverNextConstraint() {
     state.constraintQueue = queue
 
     Map r = apiCall("GET", "/homeappliances/${state.haId}/settings/${key}")
+    if (r.errorKey == "LOCAL.Budget") {
+        log.warn "Discovery constraint fetch stopped - daily API request budget reached with ${queue.size()} keys still queued"
+        state.constraintQueue = []
+        finishDiscovery()
+        return
+    }
     if (r.ok) {
         Map d = r.data as Map
         Map constraints = (d.constraints ?: [:]) as Map
@@ -871,6 +916,11 @@ private void finishDiscovery() {
 
 void refreshConstraints() {
     if (!state.haId) return
+    Integer budget = (dailyRequestBudget ?: 800) as Integer
+    if (currentRequestCount() >= budget) {
+        log.warn "refreshConstraints skipped - daily API request budget (${budget}) reached"
+        return
+    }
     List keys = ((state.discovered?.settings ?: []) as List)
     state.constraintQueue = keys.take(DISCOVERY_MAX_CONSTRAINTS)
     state.constraintsFetched = 0
@@ -1035,11 +1085,19 @@ void connectStream() {
         return
     }
 
+    resetStreamReconnectDayIfNeeded()
     Integer reconnectsToday = (state.reconnectsToday ?: 0) as Integer
     if (reconnectsToday >= MAX_RECONNECTS_PER_DAY) {
         log.error "Reached ${MAX_RECONNECTS_PER_DAY} stream reconnects today - disabling the event stream and " +
                    "falling back to polling for the rest of the day."
         updateAttr("streamStatus", "disabled")
+        armFallbackPolling()
+        return
+    }
+
+    Integer budget = (dailyRequestBudget ?: 800) as Integer
+    if (currentRequestCount() >= budget) {
+        log.warn "Cannot open event stream - daily API request budget (${budget}) reached. Falling back to polling."
         armFallbackPolling()
         return
     }
@@ -1147,7 +1205,7 @@ private void handleSseMessage(String message) {
         case "CONNECTED":
             updateAttr("applianceConnected", "true")
             // A fresh connection to the appliance necessarily missed whatever changed while it was gone - resync.
-            runIn(10, "reconcile")
+            runIn(10, "reconcileIfDue", [data: [minMinutes: 15, reason: "stream CONNECTED"]])
             break
         case "DISCONNECTED":
             updateAttr("applianceConnected", "false")
@@ -1185,11 +1243,10 @@ void eventStreamStatus(String message) {
     if (message?.startsWith("START")) {
         updateAttr("streamStatus", "connected")
         state.streamRetries = 0
-        state.reconnectsToday = 0
         state.lastStreamMs = now()
         state.processingDisconnect = false
         updateCommStatus()
-        runIn(10, "reconcile")
+        runIn(10, "reconcileIfDue", [data: [minMinutes: 15, reason: "stream START"]])
         return
     }
 
@@ -1202,7 +1259,16 @@ void eventStreamStatus(String message) {
     }
 }
 
+private void resetStreamReconnectDayIfNeeded() {
+    String today = utcDateString()
+    if (state.streamReconnectDay != today) {
+        state.streamReconnectDay = today
+        state.reconnectsToday = 0
+    }
+}
+
 private void scheduleStreamReconnect() {
+    resetStreamReconnectDayIfNeeded()
     Integer retries = ((state.streamRetries ?: 0) as Integer) + 1
     state.streamRetries = retries
     state.reconnectsToday = ((state.reconnectsToday ?: 0) as Integer) + 1
