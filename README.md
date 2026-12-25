@@ -1,5 +1,7 @@
 # Bosch Home Connect Fridge Freezer Driver
 
+Dishwasher companion driver: [`README-dishwasher.md`](README-dishwasher.md) and [`bosch-dishwasher.groovy`](bosch-dishwasher.groovy). Register a separate Device Flow application for the dishwasher so this fridge Client ID stays the fridge session owner.
+
 A Hubitat device driver for Bosch (and Siemens/Neff/other Home Connect brand) fridge-freezers, talking to the
 [Home Connect](https://www.home-connect.com) cloud API. Not affiliated with BSH Hausgeräte or Bosch.
 

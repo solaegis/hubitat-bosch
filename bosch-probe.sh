@@ -2,9 +2,9 @@
 #
 # bosch-probe.sh - standalone Home Connect wire-protocol probe, no Hubitat required.
 #
-# This is the only test harness for bosch.groovy, mirroring hubitat-rainbird/rainbird-probe.sh: a way to see the
-# real wire bytes before writing (or debugging) the driver code that has to parse them. Two questions it answers
-# empirically rather than by reading docs:
+# This is the only test harness for bosch.groovy and bosch-dishwasher.groovy, mirroring
+# hubitat-rainbird/rainbird-probe.sh: a way to see the real wire bytes before writing (or debugging) the driver
+# code that has to parse them. Two questions it answers empirically rather than by reading docs:
 #   - `refresh`: which token-refresh parameter shape (client_secret vs client_id) your app registration needs.
 #   - `stream`:  what the raw SSE bytes actually look like (bare ':' keep-alives, blank-line delimiters, event
 #                names) - the thing bosch.groovy's parse() reassembly logic has to get exactly right.
@@ -28,6 +28,10 @@
 #   ./bosch-probe.sh batch <key1> <value1> [<key2> <value2> ...]
 #   ./bosch-probe.sh stream
 #   ./bosch-probe.sh events
+#   ./bosch-probe.sh programs
+#
+# Fridge and dishwasher must use separate Device Flow Client IDs. Pairing a second client on the fridge
+# Client ID can revoke the fridge refresh token.
 #
 # Every subcommand counts against the same 1000 requests/day and 10-errors/10-minutes quota bosch.groovy has to
 # live within, so each one prints a reminder before it runs.
@@ -39,7 +43,7 @@ AUTH_BASE="https://api.home-connect.com"
 SCOPES="IdentifyAppliance Monitor Settings Control"
 
 usage() {
-    sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'
     exit 1
 }
 
@@ -255,7 +259,7 @@ cmd_stream() {
     require HC_ACCESS_TOKEN
     require HC_HAID
     quota_reminder
-    echo "Dumping raw SSE wire bytes (Ctrl-C to stop). This is the only way to validate bosch.groovy's parse()" >&2
+    echo "Dumping raw SSE wire bytes (Ctrl-C to stop). This is the only way to validate the driver's parse()" >&2
     echo "line-reassembly against reality - watch for bare ':' keep-alive lines and the blank-line delimiters." >&2
     echo "" >&2
     curl -sS -N "${API_BASE}/homeappliances/${HC_HAID}/events" \
@@ -269,6 +273,20 @@ cmd_events() {
     quota_reminder
     echo "One-shot events snapshot - answers whether this covers the same keys as /status + /settings combined." >&2
     curl -sS "${API_BASE}/homeappliances/${HC_HAID}/events" \
+        -H "Authorization: Bearer ${HC_ACCESS_TOKEN}" \
+        -H "Accept: application/vnd.bsh.sdk.v1+json" | python3 -m json.tool
+}
+
+cmd_programs() {
+    require HC_ACCESS_TOKEN
+    require HC_HAID
+    quota_reminder
+    echo "=== selected program ===" >&2
+    curl -sS "${API_BASE}/homeappliances/${HC_HAID}/programs/selected" \
+        -H "Authorization: Bearer ${HC_ACCESS_TOKEN}" \
+        -H "Accept: application/vnd.bsh.sdk.v1+json" | python3 -m json.tool
+    echo "=== active program ===" >&2
+    curl -sS "${API_BASE}/homeappliances/${HC_HAID}/programs/active" \
         -H "Authorization: Bearer ${HC_ACCESS_TOKEN}" \
         -H "Accept: application/vnd.bsh.sdk.v1+json" | python3 -m json.tool
 }
@@ -289,6 +307,7 @@ main() {
         batch)       cmd_batch "$@" ;;
         stream)      cmd_stream "$@" ;;
         events)      cmd_events "$@" ;;
+        programs)    cmd_programs "$@" ;;
         *)           usage ;;
     esac
 }

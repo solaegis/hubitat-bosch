@@ -1,10 +1,10 @@
 {
-  "packageName": "Bosch Home Connect Fridge Freezer Driver",
+  "packageName": "Bosch Home Connect Drivers",
   "author": "solaegis",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "minimumHEVersion": "2.2.8",
-  "dateReleased": "2026-08-04",
-  "releaseNotes": "Fix daily API budget burn on preference saves and stream reconnect flaps. Skip stream reconnect when healthy, debounce reconcile, stop discovery when budget exhausted.",
+  "dateReleased": "2026-12-25",
+  "releaseNotes": "Add Bosch Home Connect Dishwasher driver. Fridge driver unchanged at 1.0.1.",
   "apps": [],
   "drivers": [
     {
@@ -13,6 +13,13 @@
       "namespace": "solaegis",
       "location": "https://raw.githubusercontent.com/solaegis/hubitat-bosch/main/bosch.groovy",
       "required": true
+    },
+    {
+      "id": "c4e8a1b0-7d29-4f63-9a15-2e6b8c0d4f91",
+      "name": "Bosch Home Connect Dishwasher",
+      "namespace": "solaegis",
+      "location": "https://raw.githubusercontent.com/solaegis/hubitat-bosch/main/bosch-dishwasher.groovy",
+      "required": false
     }
   ]
 }
