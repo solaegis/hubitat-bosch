@@ -30,10 +30,23 @@
 *
 ***********************************************************************************************************************/
 
-public static String version()      {  return "v1.0.0"  }
+public static String version()      {  return "v1.0.1"  }
 
 /***********************************************************************************************************************
 *
+*   12/28/2026: 1.0.1  - Stop the 60-second stream reconnect loop: ignore the STOP caused by our own close(),
+*                        and cancel pending reconnects once the stream is up.
+*                      * Read live stream updates again: each message was cut in two, so door and program changes showed only at a poll.
+*                      * Token refresh no longer re-runs discovery or opens the stream twice.
+*                      * Run single threaded, so overlapping stream lines cannot overwrite fresh tokens in state.
+*                      * Honour the pause Home Connect states in a 429 instead of polling through it.
+*                      * Recover from cooldown, disabled (at UTC midnight), hub reboots and auth-server outages.
+*                      * Pairing survives the full code lifetime; pending checks no longer trip the cooldown.
+*                      * Drop stale queued writes; retry a failed write once at most.
+*                      * An unknown door state no longer reports contact closed.
+*                      * setSetting() can write keys that discovery did not report, as documented.
+*                      * disconnectStream stays disconnected until connectStream or a preferences save.
+*                      * Verify the stream's TLS certificate; publish lastStreamMessage keep-alives every 15 minutes.
 *   12/25/2026: 1.0.0  - First dishwasher release.
 *                      * Same Device Flow, SSE, budget, and health ladder as the fridge driver.
 *                      * Auto-selects a single Dishwasher appliance; haId preference overrides.
@@ -79,6 +92,12 @@ import groovy.transform.Field
 @Field static final Integer SSE_BUFFER_MAX         = 10240
 @Field static final Long    STREAM_STALE_MS        = 180000L
 @Field static final Integer MAX_RECONNECTS_PER_DAY = 100
+// close() reports its STOP asynchronously, a few ms later. A STOP this soon after our own close is that echo.
+@Field static final Long    SELF_CLOSE_WINDOW_MS   = 5000L
+// A stream must have lived this long before a drop restarts the reconnect ladder from the bottom.
+@Field static final Long    STREAM_STABLE_MS       = 600000L
+@Field static final Long    KEEPALIVE_EVENT_MS     = 900000L
+@Field static final Long    WRITE_MAX_AGE_MS       = 600000L
 
 // Deliberately 6, not Home Connect's own 10: the goal is to stay under the limit, not find exactly where it is.
 @Field static final Integer ERROR_BUDGET_THRESHOLD = 6
@@ -124,7 +143,9 @@ import groovy.transform.Field
 @Field static Map ATTR_TO_KEY_CACHE
 
 metadata {
-    definition (name: "Bosch Home Connect Dishwasher", namespace: "solaegis", author: "solaegis") {
+    // singleThreaded is load-bearing. parse() runs once per stream line; without it, an overlapping parse() writes
+    // back its older copy of state and silently undoes a token refresh (the likely cause of hourly repeat refreshes seen on-hub).
+    definition (name: "Bosch Home Connect Dishwasher", namespace: "solaegis", author: "solaegis", singleThreaded: true) {
 
         capability "Initialize"
         capability "Refresh"
@@ -220,7 +241,6 @@ metadata {
 void installed() {
     log.info "Bosch dishwasher driver ${version()} installed"
     state.commFailures = 0
-    state.backoff = 1
     state.requestCount = 0
     state.requestDay = utcDateString()
     initialize()
@@ -270,7 +290,24 @@ void initialize() {
         return
     }
 
+    // unschedule() above also cancelled any queued write, discovery step and fallback poll.
+    state.remove("fallbackDueMs")
+    if (state.pendingWrites) {
+        if (pendingWritesAreFresh()) runIn(2, "flushWrites", [overwrite: true])
+        else discardPendingWrites()
+    }
+
+    if (state.authExpired) {
+        updateAttr("authStatus", "expired")
+        updateAttr("commStatus", "offline")
+        if (state.authExpired == "revoked") log.warn "Home Connect authorisation was revoked. Click Start Pairing on this device page."
+        else runIn(5, "refreshAccessToken", [overwrite: true])
+        return
+    }
+
     updateAttr("authStatus", "authorized")
+    state.remove("streamPaused")
+    if (state.constraintQueue) runIn(2, "discoverNextConstraint")
     if (streamEnabled) {
         // Every preference save used to tear down and reopen the stream (+1 request) even when it was healthy.
         if (streamStatusIsHealthy()) {
@@ -280,7 +317,11 @@ void initialize() {
             connectStream()
         }
     }
-    else armFallbackPolling()
+    else {
+        closeStream()
+        setStreamStatus("disabled")
+        armFallbackPolling()
+    }
 
     // Reconcile only when stale - saving preferences repeatedly during setup was costing 2 requests per save.
     runIn(5, "reconcileIfDue", [data: [minMinutes: 30, reason: "initialize"]])
@@ -308,6 +349,10 @@ void reconcile() {
         logDebug "reconcile() skipped - no haId selected yet"
         return
     }
+    if (apiBlocked()) {
+        logDebug "reconcile() skipped - requests are paused for ${apiBlockedSeconds()}s more"
+        return
+    }
 
     Map statusResp = apiCall("GET", "/homeappliances/${state.haId}/status")
     if (statusResp.ok) (statusResp.data?.status ?: []).each { item -> applyItem(item as Map) }
@@ -317,8 +362,11 @@ void reconcile() {
 
     fetchPrograms()
 
-    state.lastReconcileMs = now()
-    updateAttr("lastPoll", nowTimestamp())
+    // Only a read that worked counts; otherwise a failed poll would suppress the next resync and look current.
+    if (statusResp.ok || settingsResp.ok) {
+        state.lastReconcileMs = now()
+        updateAttr("lastPoll", nowTimestamp())
+    }
 }
 
 /** Selected/active programs live on /programs/*, not /status. 404 is normal when nothing is selected or running. */
@@ -365,6 +413,7 @@ void reconcileIfDue(Map data = [:]) {
 /** Degraded-mode fallback. Self-disarms once the stream is healthy again - streamWatchdog's periodic reconcile
  *  (every reconcileHours) is the safety net for the steady state, this is only for when the stream cannot be trusted. */
 void pollFallback() {
+    state.remove("fallbackDueMs")
     if (streamEnabled && streamStatusIsHealthy()) {
         logDebug "pollFallback: stream is healthy, not polling"
         return
@@ -374,18 +423,25 @@ void pollFallback() {
 }
 
 private void armFallbackPolling() {
+    // Leave an already-armed poll alone, or repeated reconnects would keep pushing it out of reach.
+    if (state.fallbackDueMs && now() < (state.fallbackDueMs as Long)) return
     Integer minutes = (pollFallbackMinutes ?: "20") as Integer
+    state.fallbackDueMs = now() + (minutes * 60000L)
     runIn(minutes * 60, "pollFallback", [overwrite: true])
 }
 
 private Boolean requireAuthorized() {
     // sendEvent() is asynchronous on Hubitat, so currentValue("authStatus") can still be "pairing"
-    // in the same tick that onTokenReceived() just authorised. The access token is the source of truth.
-    if (!state.accessToken) {
+    // in the same tick that onTokenReceived() just authorised. State is the source of truth.
+    if (!isAuthorized()) {
         log.warn "Not authorised - click Start Pairing first."
         return false
     }
     return true
+}
+
+private Boolean isAuthorized() {
+    return (state.accessToken && !state.authExpired) ? true : false
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -409,7 +465,7 @@ void startPairing() {
     if (!r.ok) {
         String reason = r.json?.error_description ?: r.json?.error ?: r.transportError ?: "HTTP ${r.status}"
         log.error "Start Pairing failed: ${reason}"
-        updateAttr("authStatus", "failed")
+        updateAttr("authStatus", isAuthorized() ? "authorized" : "failed")
         return
     }
 
@@ -469,7 +525,14 @@ void checkPairing() {
     Map r = authCall("/security/oauth/token", form)
 
     if (r.ok) {
-        onTokenReceived(r.json)
+        onTokenReceived(r.json, true)
+        return
+    }
+
+    // No answer from the server says nothing about the code itself, so keep waiting for it.
+    if (r.status == null) {
+        log.warn "Pairing check could not reach Home Connect (${r.transportError}) - trying again"
+        runIn((state.pairingIntervalSeconds ?: PAIR_POLL_SECONDS) as Integer, "checkPairing")
         return
     }
 
@@ -513,20 +576,24 @@ private void stopPairing(String finalAuthStatus) {
     state.remove("deviceCode")
     state.remove("pairingExpiresAt")
     state.remove("pairingIntervalSeconds")
-    updateAttr("authStatus", finalAuthStatus)
+    // Abandoning a re-pair leaves the existing authorisation working.
+    updateAttr("authStatus", isAuthorized() ? "authorized" : finalAuthStatus)
     updateAttr("pairingCode", "")
     updateAttr("pairingUrl", "")
 }
 
-private void onTokenReceived(Map json) {
-    state.refreshTokenPrev = state.refreshToken
-    state.accessToken  = json.access_token
-    state.refreshToken = json.refresh_token
+private void onTokenReceived(Map json, Boolean newPairing) {
+    if (json.refresh_token && json.refresh_token != state.refreshToken) {
+        state.refreshTokenPrev = state.refreshToken
+        state.refreshToken = json.refresh_token
+    }
+    state.accessToken = json.access_token
     Integer expiresIn = (json.expires_in ?: 86400) as Integer
     state.tokenExpiresAt = now() + (expiresIn * 1000L)
     state.tokenObtainedAt = now()
     state.remove("triedPrevRefreshToken")
     state.remove("refreshRetryAttempt")
+    state.remove("authExpired")
 
     unschedule("checkPairing")
     state.remove("deviceCode")
@@ -538,10 +605,21 @@ private void onTokenReceived(Map json) {
     updateAttr("pairingUrl", "")
     updateAttr("tokenExpires", new Date(state.tokenExpiresAt as Long).format("yyyy-MM-dd HH:mm:ss", location?.timeZone))
 
-    log.info "Bosch dishwasher pairing complete - authorized"
-
     scheduleTokenRefresh(expiresIn)
-    configure()
+
+    if (newPairing) {
+        log.info "Bosch dishwasher pairing complete - authorized"
+        // Any open stream belongs to the previous authorisation; discovery opens the new one.
+        closeStream()
+        setStreamStatus("disconnected")
+        state.remove("streamPaused")
+        configure()
+        return
+    }
+
+    // Routine refresh. Discovery costs a request per setting, so only repeat it if it never succeeded.
+    logDebug "Access token refreshed"
+    if (!state.haId) configure()
 }
 
 void clearCredentials() {
@@ -557,10 +635,14 @@ void clearCredentials() {
     state.remove("constraints")
     state.remove("unsupported")
     state.remove("constraintQueue")
+    state.remove("authExpired")
+    state.remove("fallbackDueMs")
+    state.remove("pendingWrites")
+    state.remove("pendingWritesMs")
 
     updateAttr("authStatus", "unconfigured")
     updateAttr("commStatus", "offline")
-    updateAttr("streamStatus", "disconnected")
+    setStreamStatus("disconnected")
     updateAttr("pairingCode", "")
     updateAttr("pairingUrl", "")
 
@@ -590,10 +672,11 @@ void refreshAccessToken() {
     if (clientSecret) form.client_secret = clientSecret
     else form.client_id = clientId
 
+    state.lastRefreshAttemptMs = now()
     Map r = authCall("/security/oauth/token", form)
 
     if (r.ok) {
-        onTokenReceived(r.json)
+        onTokenReceived(r.json, false)
         restartStreamAfterRefresh()
         return
     }
@@ -608,8 +691,10 @@ void refreshAccessToken() {
             return
         }
         log.error "Your Home Connect authorisation has expired or been revoked (${err}). Click Start Pairing to re-authorise."
+        state.authExpired = "revoked"
         updateAttr("authStatus", "expired")
         closeStream()
+        setStreamStatus("disconnected")
         unschedule("refreshAccessToken")
         updateAttr("commStatus", "offline")
         return
@@ -622,8 +707,12 @@ void refreshAccessToken() {
         log.error "Token refresh failed after 3 retries (${r.json?.error_description ?: r.transportError ?: 'HTTP ' + r.status}). " +
                    "Marking authorisation as expired."
         state.refreshRetryAttempt = 0
+        // tokenWatchdog keeps trying hourly, so this recovers by itself once Home Connect is reachable.
+        state.authExpired = "retrying"
         updateAttr("authStatus", "expired")
+        updateAttr("commStatus", "offline")
         closeStream()
+        setStreamStatus("disconnected")
         return
     }
     state.refreshRetryAttempt = attempt
@@ -634,12 +723,13 @@ void refreshAccessToken() {
 }
 
 void tokenWatchdog() {
-    if (!state.accessToken || !state.tokenExpiresAt) return
+    if (!state.accessToken || !state.tokenExpiresAt || state.authExpired == "revoked") return
     Long remaining = (state.tokenExpiresAt as Long) - now()
-    if (remaining < (4 * 3600 * 1000L)) {
+    if (remaining < (4 * 3600 * 1000L) || state.authExpired) {
         logDebug "tokenWatchdog: token expires in < 4h - forcing refresh"
         refreshAccessToken()
     }
+    if (!isAuthorized()) return
 
     Integer hours = (reconcileHours ?: "6") as Integer
     Long dueMs = hours * 3600000L
@@ -650,12 +740,19 @@ void tokenWatchdog() {
 }
 
 private void restartStreamAfterRefresh() {
-    if (!streamEnabled) return
+    if (!streamEnabled || state.streamPaused || !state.haId) return
+    resetStreamReconnectDayIfNeeded()
+    if (apiBlocked() || !streamAllowanceLeft()) {
+        logDebug "Keeping the current stream - it could not be reopened right now"
+        return
+    }
     closeStream()
+    setStreamStatus("disconnected")
     state.sseBuffer = ""
     // Small deliberate gap: Home Connect frees a monitoring channel on clean close, but reconnecting in the same
     // tick risks racing that teardown server-side and burning a request on a rejection.
-    runIn(5, "connectStream")
+    state.nextReconnectMs = now() + 5000L
+    runIn(5, "connectStream", [overwrite: true])
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -726,7 +823,8 @@ private void runDiscovery() {
 
     state.discovered = [settings: settingKeys, status: statusKeys, at: now()]
 
-    List allKeys = (settingKeys + statusKeys).unique()
+    // Settings only: status keys have no constraint endpoint, and asking costs a request and a 409 each.
+    List allKeys = settingKeys.unique(false)
     state.constraintQueue = allKeys.take(DISCOVERY_MAX_CONSTRAINTS)
     state.constraints = state.constraints ?: [:]
     state.constraintsFetched = 0
@@ -750,8 +848,8 @@ void discoverNextConstraint() {
 
     // Status keys have no settings-shaped constraint endpoint; Home Connect answers 404 or 409.
     Map r = apiCall("GET", "/homeappliances/${state.haId}/settings/${key}", null, true)
-    if (r.errorKey == "LOCAL.Budget") {
-        log.warn "Discovery constraint fetch stopped - daily API request budget reached with ${queue.size()} keys still queued"
+    if (r.errorKey?.startsWith("LOCAL.") || r.status == 429) {
+        log.warn "Discovery constraint fetch stopped (${r.error ?: r.errorKey}) with ${queue.size()} keys still queued. Run refreshConstraints later."
         state.constraintQueue = []
         finishDiscovery()
         return
@@ -799,12 +897,16 @@ private void finishDiscovery() {
         unmapped.each { k -> log.info "  ${k}" }
     }
 
-    if (streamEnabled) connectStream()
-    else armFallbackPolling()
+    if (!streamEnabled) armFallbackPolling()
+    else if (!state.streamPaused && !streamStatusIsHealthy()) connectStream()
 }
 
 void refreshConstraints() {
     if (!state.haId) return
+    if (apiBlocked()) {
+        log.warn "refreshConstraints skipped - requests are paused for ${apiBlockedSeconds()}s more"
+        return
+    }
     Integer budget = (dailyRequestBudget ?: 800) as Integer
     if (currentRequestCount() >= budget) {
         log.warn "refreshConstraints skipped - daily API request budget (${budget}) reached"
@@ -883,7 +985,8 @@ private void applyItem(Map item) {
             }
             updateAttr(attr, mapped)
             if (key == KEY_DOOR_STATE) {
-                updateAttr("contact", mapped == "open" ? "open" : "closed")
+                // ContactSensor has no "unknown", so keep the last real reading instead of claiming the door is shut.
+                if (mapped != "unknown") updateAttr("contact", mapped)
             }
             break
 
@@ -954,25 +1057,29 @@ void connectStream() {
     }
     if (!requireAuthorized() || !state.haId) return
 
-    if (state.cooldownUntil && now() < (state.cooldownUntil as Long)) {
-        logDebug "connectStream() deferred - in cooldown"
-        runIn(60, "connectStream")
+    state.remove("streamPaused")
+    // This is the attempt any pending reconnect was scheduled for.
+    unschedule("connectStream")
+
+    resetStreamReconnectDayIfNeeded()
+    if (streamStatusIsHealthy() && (apiBlocked() || !streamAllowanceLeft())) {
+        logDebug "connectStream() skipped - the stream is up and could not be reopened right now"
         return
     }
 
-    resetStreamReconnectDayIfNeeded()
-    Integer reconnectsToday = (state.reconnectsToday ?: 0) as Integer
-    if (reconnectsToday >= MAX_RECONNECTS_PER_DAY) {
-        log.error "Reached ${MAX_RECONNECTS_PER_DAY} stream reconnects today - disabling the event stream and " +
-                   "falling back to polling for the rest of the day."
-        updateAttr("streamStatus", "disabled")
+    if (apiBlocked()) {
+        logDebug "connectStream() deferred - requests are paused for ${apiBlockedSeconds()}s more"
+        setStreamStatus("cooldown")   // streamWatchdog reconnects once the pause is over
         armFallbackPolling()
         return
     }
 
-    Integer budget = (dailyRequestBudget ?: 800) as Integer
-    if (currentRequestCount() >= budget) {
-        log.warn "Cannot open event stream - daily API request budget (${budget}) reached. Falling back to polling."
+    if (!streamAllowanceLeft()) {
+        if (state.streamStatus != "disabled") {
+            log.error "Out of stream reconnects (${MAX_RECONNECTS_PER_DAY}) or API requests for today - polling until the counters reset at UTC midnight."
+        }
+        closeStream()
+        setStreamStatus("disabled")   // streamWatchdog reconnects once the counters reset
         armFallbackPolling()
         return
     }
@@ -981,7 +1088,8 @@ void connectStream() {
 
     state.sseBuffer = ""
     state.lastStreamMs = now()
-    updateAttr("streamStatus", "connecting")
+    state.processingDisconnect = false
+    setStreamStatus("connecting")
 
     String url = "${API_BASE}/homeappliances/${state.haId}/events"
     incrementRequestCount()
@@ -989,7 +1097,7 @@ void connectStream() {
     try {
         interfaces.eventStream.connect(url, [
             rawData        : true,
-            ignoreSSLIssues: true,
+            ignoreSSLIssues: false,   // this request carries the access token
             readTimeout    : 120,
             headers        : [
                 "Authorization"  : "Bearer ${state.accessToken}",
@@ -999,90 +1107,111 @@ void connectStream() {
         ])
     }
     catch (Exception e) {
-        log.error "Failed to open the Home Connect event stream: ${e.class.simpleName} - ${e.message}"
+        log.error "Failed to open the Home Connect event stream: ${e}"
         scheduleStreamReconnect()
     }
 }
 
 void disconnectStream() {
+    // Stays closed until Connect Stream or a preferences save; the reconnect and watchdog paths honour this flag.
+    state.streamPaused = true
+    unschedule("connectStream")
     closeStream()
-    updateAttr("streamStatus", "disconnected")
+    setStreamStatus("disconnected")
 }
 
 private void closeStream() {
+    state.selfCloseMs = now()
     try { interfaces.eventStream.close() } catch (ignored) { }
 }
 
-void parse(String line) {
-    state.lastStreamMs = now()
-
-    // Hubitat delivers ONE LINE PER CALL with the trailing newline stripped, and delivers the SSE blank-line
-    // message delimiter as an EMPTY call. The empty calls are not noise - they are the only record separator
-    // available, and discarding them makes every message unterminated. Confirmed against community reports of
-    // Hubitat's eventStream client and against craigde/hubitat-homeconnect-v3's changelog, which is the source
-    // of this lesson.
-    String buf = (state.sseBuffer ?: "") + (line ?: "") + "\n"
-
-    if (buf.length() > SSE_BUFFER_MAX) {
-        log.warn "SSE buffer exceeded ${SSE_BUFFER_MAX} bytes without a message delimiter - discarding and resynchronising."
-        state.sseBuffer = ""
-        return
-    }
-
-    Integer i
-    while ((i = buf.indexOf("\n\n")) >= 0) {
-        String message = buf.substring(0, i)
-        buf = buf.substring(i + 2)
-        handleSseMessage(message)
-    }
-    state.sseBuffer = buf
+/** state is readable immediately; the attribute is not, because sendEvent() is asynchronous. */
+private void setStreamStatus(String status) {
+    state.streamStatus = status
+    updateAttr("streamStatus", status)
 }
 
-/** Parses one reassembled SSE message (event/id/data fields) and dispatches on its event type. */
-private void handleSseMessage(String message) {
-    if (!message?.trim()) return
+private Boolean streamAllowanceLeft() {
+    Integer budget = (dailyRequestBudget ?: 800) as Integer
+    return ((state.reconnectsToday ?: 0) as Integer) < MAX_RECONNECTS_PER_DAY && currentRequestCount() < budget
+}
 
-    String eventType = null
-    List dataLines = []
+/**
+ * Takes whatever piece of the stream the hub hands over and works line by line. On the hub each line arrives with its
+ * own line break (inferred on a C-5, 12/2026), so a blank line cannot be used to find the end of a message: that cut
+ * every message in two and silently dropped the update. Nothing here depends on blank lines, or on whether "event:"
+ * comes before or after "data:".
+ */
+void parse(String chunk) {
+    state.lastStreamMs = now()
+    (chunk ?: "").split("\r?\n").each { handleStreamLine(it as String) }
+}
 
-    message.split("\n").each { rawLine ->
-        // Keep-alives arrive as a bare ':' comment line, not "event: KEEP-ALIVE" - a naive event:-only parser
-        // would report a dead stream every 55 seconds because it never sees anything on the "event" field.
-        if (rawLine.startsWith(":")) return
-        Integer colon = rawLine.indexOf(":")
-        if (colon < 0) return
-        String field = rawLine.substring(0, colon)
-        String value = rawLine.substring(colon + 1)
-        if (value.startsWith(" ")) value = value.substring(1)
+private void handleStreamLine(String line) {
+    if (!line) return
+    String field = ["data", "event", "id", "retry"].find { line.startsWith(it + ":") }
+    Boolean comment = line.startsWith(":")
 
-        if (field == "event") eventType = value
-        else if (field == "data") dataLines << value
+    // Only a line that is not a field of its own can be the rest of a data line the hub cut in two.
+    if (state.sseBuffer) {
+        if (!field && !comment) {
+            handleStreamData(state.sseBuffer + line)
+            return
+        }
+        log.warn "Discarding an incomplete Home Connect stream message (${state.sseBuffer.length()} characters)."
+        state.sseBuffer = ""
     }
 
-    if (dataLines.isEmpty() && eventType == null) {
-        // Pure ':' comment-only message, i.e. a keep-alive - liveness already recorded via lastStreamMs.
-        updateAttr("lastStreamMessage", nowTimestamp())
+    if (comment) {
+        recordKeepAlive()
+        return
+    }
+    if (!field) {
+        if (line.startsWith("{")) handleStreamData(line)
         return
     }
 
-    String dataJoined = dataLines.join("\n")
-    updateAttr("lastStreamMessage", nowTimestamp())
+    String value = line.substring(field.length() + 1).trim()
+    if (field == "data") handleStreamData(value)
+    else if (field == "event") handleStreamEvent(value)
+}
 
+/** STATUS, NOTIFY and EVENT messages all carry the same items list, so the data is applied without needing the type. */
+private void handleStreamData(String json) {
+    if (!json) return
+    Map data
+    try { data = new JsonSlurper().parseText(json) as Map }
+    catch (Exception e) {
+        if (json.length() > SSE_BUFFER_MAX) {
+            log.warn "Discarding an incomplete Home Connect stream message (${json.length()} characters)."
+            state.sseBuffer = ""
+        }
+        else state.sseBuffer = json   // the rest may follow in the next call
+        return
+    }
+    state.sseBuffer = ""
+    if (!data?.items) return
+    recordStreamMessage()
+    data.items.each { item -> applyItem(item as Map) }
+}
+
+private void handleStreamEvent(String eventType) {
     switch (eventType) {
         case "KEEP-ALIVE":
+            recordKeepAlive()
             break
         case "STATUS":
         case "NOTIFY":
         case "EVENT":
-            Map data = parseJsonSafely(dataJoined)
-            (data?.items ?: []).each { item -> applyItem(item as Map) }
-            break
+            break   // handled from the data line
         case "CONNECTED":
+            recordStreamMessage()
             updateAttr("applianceConnected", "true")
             // A fresh connection to the appliance necessarily missed whatever changed while it was gone - resync.
             runIn(10, "reconcileIfDue", [data: [minMinutes: 15, reason: "stream CONNECTED"]])
             break
         case "DISCONNECTED":
+            recordStreamMessage()
             updateAttr("applianceConnected", "false")
             // Deliberately NOT touching commStatus here - the dishwasher losing WiFi is not the hub losing the cloud.
             break
@@ -1091,13 +1220,15 @@ private void handleSseMessage(String message) {
     }
 }
 
-private Map parseJsonSafely(String json) {
-    if (!json) return [:]
-    try { return new JsonSlurper().parseText(json) as Map }
-    catch (Exception e) {
-        log.warn "Could not parse SSE data as JSON: ${e.message}"
-        return [:]
-    }
+private void recordStreamMessage() {
+    state.lastMessageEventMs = now()
+    updateAttr("lastStreamMessage", nowTimestamp())
+}
+
+/** Keep-alives arrive every 55s. Publishing each one would be ~1,570 events a day that say nothing new. */
+private void recordKeepAlive() {
+    if ((now() - ((state.lastMessageEventMs ?: 0) as Long)) < KEEPALIVE_EVENT_MS) return
+    recordStreamMessage()
 }
 
 /**
@@ -1110,14 +1241,20 @@ void eventStreamStatus(String message) {
 
     if (message?.contains("Too many follow-up requests") || message?.contains("ProtocolException")) {
         log.warn "Home Connect stream reported a rate signal (${message}) - backing off and refreshing the token first."
-        state.streamRetries = Math.max((state.streamRetries ?: 0) as Integer, 2)   // force at least the 240s tier
-        refreshAccessToken()
+        state.streamRetries = Math.max((state.streamRetries ?: 0) as Integer, 2)   // skip the two shortest delays
+        state.remove("streamStartedMs")
+        setStreamStatus("disconnected")
+        if ((now() - ((state.lastRefreshAttemptMs ?: 0) as Long)) > 600000L) refreshAccessToken()
+        // After the refresh, so this longer delay replaces the refresh's own 5s reconnect.
+        if (isAuthorized()) scheduleStreamReconnect()
         return
     }
 
     if (message?.startsWith("START")) {
-        updateAttr("streamStatus", "connected")
-        state.streamRetries = 0
+        // The stream is up, so a reconnect still pending from an earlier drop would only tear it down again.
+        unschedule("connectStream")
+        setStreamStatus("connected")
+        state.streamStartedMs = now()
         state.lastStreamMs = now()
         state.processingDisconnect = false
         updateCommStatus()
@@ -1126,9 +1263,17 @@ void eventStreamStatus(String message) {
     }
 
     if (message?.startsWith("STOP") || message?.startsWith("ERROR")) {
+        // Our own close() comes back as a STOP. Treating that as a drop is what caused a reconnect every 60s.
+        if (message.startsWith("STOP") && state.selfCloseMs && (now() - (state.selfCloseMs as Long)) < SELF_CLOSE_WINDOW_MS) {
+            state.remove("selfCloseMs")
+            logDebug "Ignoring the STOP from our own close()"
+            return
+        }
+        if (state.streamPaused || !streamEnabled || !isAuthorized()) return
         if (state.processingDisconnect) return
         state.processingDisconnect = true
-        updateAttr("streamStatus", "disconnected")
+        state.disconnectedAtMs = now()
+        setStreamStatus("disconnected")
         updateCommStatus()
         scheduleStreamReconnect()
     }
@@ -1144,41 +1289,69 @@ private void resetStreamReconnectDayIfNeeded() {
 
 private void scheduleStreamReconnect() {
     resetStreamReconnectDayIfNeeded()
+    Long startedMs = (state.streamStartedMs ?: 0) as Long
+    if (startedMs && (((state.lastStreamMs ?: 0) as Long) - startedMs) > STREAM_STABLE_MS) state.streamRetries = 0
+    state.remove("streamStartedMs")
+
     Integer retries = ((state.streamRetries ?: 0) as Integer) + 1
     state.streamRetries = retries
     state.reconnectsToday = ((state.reconnectsToday ?: 0) as Integer) + 1
 
-    List<Integer> ladder = [60, 120, 240, 300]
+    // The last tier keeps a stream that flaps all day under MAX_RECONNECTS_PER_DAY.
+    List<Integer> ladder = [60, 120, 240, 900]
     Integer delay = ladder[Math.min(retries - 1, ladder.size() - 1)]
     logDebug "Scheduling stream reconnect attempt ${retries} in ${delay}s"
+    state.nextReconnectMs = now() + (delay * 1000L)
     runIn(delay, "connectStream", [overwrite: true])
+    armFallbackPolling()
 }
 
+/** Every 5 minutes. No non-connected status may be a dead end: each one has a way back to connectStream() here. */
 void streamWatchdog() {
-    if (!streamEnabled || device.currentValue("authStatus") != "authorized") return
-    if (state.cooldownUntil && now() < (state.cooldownUntil as Long)) return
+    if (!streamEnabled || state.streamPaused || !isAuthorized() || !state.haId) return
+    updateCommStatus()
 
-    // Hubitat can fire a reconnect while the stream is, in fact, still alive. If parse() has kept firing since the
-    // reconnect was scheduled, trust that evidence over the platform's own status callback - handled in exactly
-    // one place.
-    if (state.processingDisconnect && ((now() - ((state.lastStreamMs ?: 0) as Long)) < STREAM_STALE_MS)) {
+    Long lastMs = (state.lastStreamMs ?: 0) as Long
+    Boolean stale = (now() - lastMs) > STREAM_STALE_MS
+
+    // Hubitat can report a drop while the stream is, in fact, still alive. Lines that arrived after the reported
+    // drop are the evidence; a line from just before it is not.
+    if (state.processingDisconnect && !stale && lastMs > (((state.disconnectedAtMs ?: 0) as Long) + 2000L)) {
         unschedule("connectStream")
         state.processingDisconnect = false
-        updateAttr("streamStatus", "connected")
+        state.streamStartedMs = now()
+        setStreamStatus("connected")
         return
     }
 
-    Long lastMs = (state.lastStreamMs ?: 0) as Long
-    if (device.currentValue("streamStatus") == "connected" && (now() - lastMs) > STREAM_STALE_MS) {
-        log.warn "No stream activity for ${((now() - lastMs) / 1000) as Integer}s - reconnecting."
-        closeStream()
-        state.sseBuffer = ""
-        scheduleStreamReconnect()
+    switch (state.streamStatus ?: device.currentValue("streamStatus")) {
+        case "connected":
+        case "connecting":
+            if (stale) {
+                log.warn "No stream activity for ${((now() - lastMs) / 1000) as Integer}s - reconnecting."
+                closeStream()
+                state.sseBuffer = ""
+                setStreamStatus("disconnected")
+                scheduleStreamReconnect()
+            }
+            break
+        case "cooldown":
+            if (!apiBlocked()) connectStream()
+            break
+        case "disabled":
+            resetStreamReconnectDayIfNeeded()
+            if (!apiBlocked() && streamAllowanceLeft()) connectStream()
+            break
+        default:
+            // Disconnected with a reconnect that is overdue: the timer was lost.
+            if (now() > (((state.nextReconnectMs ?: 0) as Long) + 60000L)) connectStream()
     }
 }
 
 private Boolean streamStatusIsHealthy() {
-    return device.currentValue("streamStatus") == "connected"
+    // After a hub reboot the saved status still says "connected" while the socket is gone, so require recent traffic.
+    String status = (state.streamStatus ?: device.currentValue("streamStatus")) as String
+    return status == "connected" && (now() - ((state.lastStreamMs ?: 0) as Long)) < STREAM_STALE_MS
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1187,13 +1360,12 @@ private Boolean streamStatusIsHealthy() {
 // itself unaffordable against a 1000/day quota.
 // ---------------------------------------------------------------------------------------------------------------------
 
-private void putSetting(String key, def value) {
+private void putSetting(String key, def value, Boolean skipDiscoveryCheck = false) {
     if (!key) return
     if (!requireAuthorized()) return
 
-    if (state.cooldownUntil && now() < (state.cooldownUntil as Long)) {
-        Long secs = (((state.cooldownUntil as Long) - now()) / 1000) as Long
-        log.warn "Write to ${key} refused - in cooldown for ${secs}s more (too many recent API errors)"
+    if (apiBlocked()) {
+        log.warn "Write to ${key} refused - requests are paused for ${apiBlockedSeconds()}s more (rate limit or too many recent API errors)"
         return
     }
 
@@ -1211,7 +1383,7 @@ private void putSetting(String key, def value) {
     }
 
     List discoveredSettings = (state.discovered?.settings ?: []) as List
-    if (discoveredSettings && !(key in discoveredSettings)) {
+    if (!skipDiscoveryCheck && discoveredSettings && !(key in discoveredSettings)) {
         log.warn "This appliance did not report ${key} during discovery - refusing to write it. Click Configure to " +
                   "re-check, or use setSetting() if you are sure the key is correct."
         return
@@ -1236,9 +1408,11 @@ private void putSetting(String key, def value) {
         return
     }
 
+    if (state.pendingWrites && !pendingWritesAreFresh()) discardPendingWrites()
     Map pending = (state.pendingWrites ?: [:]) as Map
     pending[key] = validated
     state.pendingWrites = pending
+    state.pendingWritesMs = now()
 
     // 2s batching window: a dashboard slider or a rule that sets several settings at once collapses into one PUT.
     runIn(2, "flushWrites", [overwrite: true])
@@ -1291,7 +1465,33 @@ private def validateSettingValue(String key, def value, Map constraint) {
     return value
 }
 
+/** A queued write is only meant to wait seconds. One that lost its timer must not ride along with a later command. */
+private Boolean pendingWritesAreFresh() {
+    return (now() - ((state.pendingWritesMs ?: 0) as Long)) < WRITE_MAX_AGE_MS
+}
+
+private void discardPendingWrites() {
+    log.warn "Discarding a stale queued write that was never sent: ${state.pendingWrites}"
+    state.remove("pendingWrites")
+    state.remove("pendingWritesMs")
+}
+
+/** Queue one retry of a failed write. A newer value the user set in the meantime wins. */
+private void retryWrites(Map keyValues, Integer delaySeconds) {
+    state.writeRetried = true
+    Map merged = [:]
+    merged.putAll(keyValues)
+    merged.putAll((state.pendingWrites ?: [:]) as Map)
+    state.pendingWrites = merged
+    state.pendingWritesMs = now()
+    runIn(delaySeconds, "flushWrites", [overwrite: true])
+}
+
 void flushWrites() {
+    if (state.pendingWrites && !pendingWritesAreFresh()) {
+        discardPendingWrites()
+        return
+    }
     Map pending = (state.pendingWrites ?: [:]) as Map
     if (!pending) return
     state.pendingWrites = [:]
@@ -1321,13 +1521,16 @@ private void putSettingBatch(Map keyValues) {
 }
 
 private void handleWriteResponse(Map keyValues, Map r) {
+    // One retry per write, whatever the reason. Cleared here so no exit path can leave it set for the next write.
+    Boolean alreadyRetried = (state.writeRetried == true)
+    state.remove("writeRetried")
+
     if (r.ok) {
         // Optimistic update, no read-back: the NOTIFY arrives free over the stream, and a read-back would be a
         // wasted request against the 1000/day quota.
         keyValues.each { key, value ->
             if (KEY_MAP[key]) applyItem([key: key, value: value])
         }
-        state.remove("writeRetried")
         if (confirmWrites || !streamStatusIsHealthy()) {
             runIn(30, "confirmWrite", [data: [keys: keyValues.keySet() as List]])
         }
@@ -1337,14 +1540,11 @@ private void handleWriteResponse(Map keyValues, Map r) {
     if (r.errorKey == "BSH.Common.Error.LockedByLocalControl") {
         // Transient: someone is at the appliance's own control panel. One retry, never a loop - a user standing
         // there for two minutes would otherwise generate a dozen 409s and trip the API error budget.
-        if (!state.writeRetried) {
-            state.writeRetried = true
+        if (!alreadyRetried) {
             log.warn "Write refused - the appliance is being operated at its own control panel. Retrying once in 10s."
-            state.pendingWrites = keyValues
-            runIn(10, "flushWrites")
+            retryWrites(keyValues, 10)
         }
         else {
-            state.remove("writeRetried")
             log.warn "Write refused - the appliance is being operated at its own control panel. Try again in a moment."
         }
         return
@@ -1373,18 +1573,17 @@ private void handleWriteResponse(Map keyValues, Map r) {
         return
     }
 
-    if (r.status == 401) {
+    if (r.status == 401 && !alreadyRetried) {
         log.warn "Write rejected (401) - refreshing the access token and retrying once."
         refreshAccessToken()
-        state.pendingWrites = keyValues
-        runIn(3, "flushWrites")
+        if (isAuthorized()) retryWrites(keyValues, 3)
         return
     }
 
-    if (r.status == 429) {
-        log.warn "Write rate-limited (429) - re-queuing."
-        state.pendingWrites = keyValues
-        runIn(60, "flushWrites")
+    if (r.status == 429 && !alreadyRetried && apiBlockedSeconds() <= 120) {
+        Integer delay = (apiBlockedSeconds() as Integer) + 5
+        log.warn "Write rate-limited (429) - retrying once in ${delay}s."
+        retryWrites(keyValues, delay)
         return
     }
 
@@ -1420,7 +1619,7 @@ void setSetting(key, value) {
     if (value == "true") coerced = true
     else if (value == "false") coerced = false
     else if (value?.toString()?.isNumber()) coerced = new BigDecimal(value.toString())
-    putSetting(key as String, coerced)
+    putSetting(key as String, coerced, true)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1433,10 +1632,9 @@ void setSetting(key, value) {
 // ---------------------------------------------------------------------------------------------------------------------
 
 private Map apiCall(String method, String path, Map body = null, Boolean allow404 = false) {
-    if (state.cooldownUntil && now() < (state.cooldownUntil as Long)) {
-        Long secs = (((state.cooldownUntil as Long) - now()) / 1000) as Long
-        logDebug "apiCall(${method} ${path}) refused - in cooldown for ${secs}s more"
-        return [ok: false, status: null, data: null, errorKey: "LOCAL.Cooldown", error: "in cooldown"]
+    if (apiBlocked()) {
+        logDebug "apiCall(${method} ${path}) refused - requests are paused for ${apiBlockedSeconds()}s more"
+        return [ok: false, status: null, data: null, errorKey: "LOCAL.Cooldown", error: "requests paused for ${apiBlockedSeconds()}s"]
     }
     Integer budget = (dailyRequestBudget ?: 800) as Integer
     if (currentRequestCount() >= budget) {
@@ -1523,6 +1721,7 @@ private Map apiCall(String method, String path, Map body = null, Boolean allow40
             }
         }
         catch (ignored) { }
+        if (result.status == 429) recordRateLimit(retryAfterHeader(e), result.error as String)
         if (allow404 && result.status in [404, 409]) {
             return result
         }
@@ -1532,7 +1731,7 @@ private Map apiCall(String method, String path, Map body = null, Boolean allow40
     }
     catch (Exception e) {
         // Backstop. Nothing from the network layer may escape into device logic or kill the hub thread.
-        result.error = "Unexpected error talking to Home Connect: ${e.class.simpleName} - ${e.message}"
+        result.error = "Unexpected error talking to Home Connect: ${e}"
         recordApiError()
         return result
     }
@@ -1544,6 +1743,7 @@ private Map apiCall(String method, String path, Map body = null, Boolean allow40
         return result
     }
     else if (result.status && result.status >= 400) {
+        if (result.status == 429) recordRateLimit(null, result.error as String)
         logHttpError(result.status as Integer, method, path)
         recordApiError()
     }
@@ -1557,12 +1757,8 @@ private Map authCall(String path, Map form) {
         logDebug "authCall(${path}) refused - in cooldown"
         return [ok: false, status: null, json: null, transportError: "in cooldown"]
     }
-    Integer budget = (dailyRequestBudget ?: 800) as Integer
-    if (currentRequestCount() >= budget) {
-        log.warn "authCall(${path}) refused - daily API request budget (${budget}) reached"
-        return [ok: false, status: null, json: null, transportError: "budget exhausted"]
-    }
-
+    // Deliberately not gated by the daily budget or an /api rate limit: a skipped refresh costs the whole
+    // authorisation, and Home Connect still answers here while /api is returning 429.
     incrementRequestCount()
 
     String formBody = form.collect { k, v ->
@@ -1594,16 +1790,18 @@ private Map authCall(String path, Map form) {
     catch (groovyx.net.http.HttpResponseException e) {
         result.status = e.statusCode as Integer
         try { result.json = (e.response?.data instanceof Map) ? e.response.data : null } catch (ignored) { }
-        recordApiError()
+        // "Not approved yet" is the expected answer while pairing. Counting it tripped the cooldown on check 6,
+        // three minutes into a five-minute code. PAIR_MAX_ATTEMPTS already keeps these under Home Connect's limit.
+        if (!((result.json?.error as String) in ["authorization_pending", "slow_down"])) recordApiError()
         return result
     }
     catch (Exception e) {
-        result.transportError = "Unexpected error talking to the Home Connect auth server: ${e.class.simpleName} - ${e.message}"
+        result.transportError = "Unexpected error talking to the Home Connect auth server: ${e}"
         recordApiError()
         return result
     }
 
-    if (!result.ok) recordApiError()
+    if (!result.ok && !((result.json?.error as String) in ["authorization_pending", "slow_down"])) recordApiError()
     return result
 }
 
@@ -1659,7 +1857,6 @@ private void recordSuccess() {
         log.info "Home Connect is responding again"
     }
     state.commFailures = 0
-    state.backoff = 1
     updateCommStatus()
 }
 
@@ -1680,10 +1877,6 @@ private void recordFailure(String reason) {
         logDebug "Home Connect call failed (${reason}) - still offline after ${failures} failures"
     }
 
-    if (failures >= threshold) {
-        // 1x, 2x, 4x, 8x the base interval, then hold.
-        state.backoff = Math.min(((state.backoff ?: 1) as Integer) * 2, 8)
-    }
     updateCommStatus()
 }
 
@@ -1701,33 +1894,51 @@ private void recordApiError() {
     Boolean alreadyInCooldown = state.cooldownUntil && now() < (state.cooldownUntil as Long)
     if (timestamps.size() >= ERROR_BUDGET_THRESHOLD && !alreadyInCooldown) {
         state.cooldownUntil = now() + 600000L
-        updateAttr("streamStatus", "cooldown")
+        // An open stream makes no requests, so it carries on through the pause.
+        if (!streamStatusIsHealthy()) setStreamStatus("cooldown")
         log.error "${timestamps.size()} API errors in the last 10 minutes. Home Connect blocks a client after 10, " +
                    "for 10 minutes. Pausing all requests until ${new Date(state.cooldownUntil as Long).format('HH:mm:ss', location?.timeZone)} to avoid that."
     }
     recordFailure("API error")
 }
 
-private void updateCommStatus() {
-    Boolean authorized = device.currentValue("authStatus") == "authorized"
-    Boolean inCooldown = state.cooldownUntil && now() < (state.cooldownUntil as Long)
-    Boolean tooManyFailures = ((state.commFailures ?: 0) as Integer) >= ((failureThreshold ?: 3) as Integer)
+/** Seconds until requests may resume: our own error cooldown, or the period Home Connect named in a 429. */
+private Long apiBlockedSeconds() {
+    Long until = Math.max((state.cooldownUntil ?: 0) as Long, (state.rateLimitedUntil ?: 0) as Long)
+    return until > now() ? (((until - now() + 999L) / 1000L) as Long) : 0L
+}
 
-    String status
-    if (!authorized || inCooldown || tooManyFailures) {
-        status = "offline"
+private Boolean apiBlocked() {
+    return apiBlockedSeconds() > 0
+}
+
+/** Home Connect says how long a 429 lasts. Polling through it is pointless and each attempt is another error. */
+private void recordRateLimit(String retryAfter, String description) {
+    Long seconds = null
+    if (retryAfter?.trim()?.isLong()) seconds = retryAfter.trim() as Long
+    if (seconds == null && description) {
+        def m = (description =~ /(\d+) seconds/)
+        if (m.find()) seconds = m.group(1) as Long
     }
-    else if (streamStatusIsHealthy() || ((state.commFailures ?: 0) as Integer) == 0) {
-        status = "online"
-    }
-    else {
-        status = "offline"
-    }
-    updateAttr("commStatus", status)
+    seconds = Math.min(Math.max(seconds ?: 60L, 1L), 86400L)
+    state.rateLimitedUntil = now() + (seconds * 1000L)
+    log.warn "Home Connect rate limit reached - pausing requests until " +
+             "${new Date(state.rateLimitedUntil as Long).format('yyyy-MM-dd HH:mm:ss', location?.timeZone)}."
+}
+
+private String retryAfterHeader(def e) {
+    try { return e.response?.getFirstHeader("Retry-After")?.value as String } catch (ignored) { return null }
+}
+
+/** An open stream proves the link to the cloud by itself, even while requests are paused. */
+private void updateCommStatus() {
+    Boolean tooManyFailures = ((state.commFailures ?: 0) as Integer) >= ((failureThreshold ?: 3) as Integer)
+    Boolean online = isAuthorized() && (streamStatusIsHealthy() || (!apiBlocked() && !tooManyFailures))
+    updateAttr("commStatus", online ? "online" : "offline")
 }
 
 private String utcDateString() {
-    return new Date().format("yyyy-MM-dd", TimeZone.getTimeZone("UTC"))
+    return new Date(now()).format("yyyy-MM-dd", TimeZone.getTimeZone("UTC"))
 }
 
 private Integer currentRequestCount() {
@@ -1790,7 +2001,7 @@ private BigDecimal validateRange(def value, BigDecimal min, BigDecimal max, Stri
 }
 
 private String nowTimestamp() {
-    return new Date().format("yyyy-MM-dd HH:mm:ss", location?.timeZone)
+    return new Date(now()).format("yyyy-MM-dd HH:mm:ss", location?.timeZone)
 }
 
 private void logDebug(String msg) {
@@ -1823,7 +2034,7 @@ private void logDebug(String msg) {
 *   event: NOTIFY
 *   data: {"items":[{"key":"...","value":...,"unit":"°C","timestamp":...,"level":"hint","handling":"none"}]}
 *   id: <haId>
-*   (blank line terminates the message; keep-alives are a bare ':' comment line, not "event: KEEP-ALIVE")
+*   (keep-alives are an empty "data:" with "event: KEEP-ALIVE", or a bare ':' line; the driver accepts both)
 *
 * Rate limits (per client_id + Home Connect account): 1000 req/day, 50 req/min, 10 req/s avg (20 burst),
 * 10 token refreshes/min (100/day), 10 error-producing requests per 10 min -> blocked 10 min. Opening an SSE

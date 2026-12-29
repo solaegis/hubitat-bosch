@@ -115,9 +115,10 @@ attributes at runtime, so unsupported ones simply stay blank rather than showing
 - Home Connect's vendor `Content-Type: application/vnd.bsh.sdk.v1+json` has no registered encoder on Hubitat's
   HTTP stack. Every PUT body is pre-serialised to a JSON string before being sent, specifically to avoid a
   driver-side crash trying to encode it.
-- Hubitat's SSE client delivers **one line per `parse()` call**, with the SSE blank-line message delimiter
-  arriving as an **empty call** - not as noise to discard, but as the only record separator available.
-  Keep-alives arrive as a bare `:` comment line, never as `event: KEEP-ALIVE`.
+- Hubitat's SSE client delivers **one line per `parse()` call**. The driver handles each line on its own and never
+  relies on blank lines to find the end of a message; doing so cut every message in two and dropped live updates.
+- Closing a stream makes Hubitat report a `STOP` a few milliseconds later. The driver ignores that echo; treating it
+  as a dropped connection caused a reconnect every 60 seconds.
 - Hubitat can report a stream as `STOP`/`ERROR` while it is, in fact, still alive; the driver cross-checks
   against whether `parse()` has kept firing before actually reconnecting.
 
@@ -130,8 +131,14 @@ source comments at each point they apply.
 Home Connect allows 1000 requests/day, 50/min, and blocks a client for 10 minutes after 10 error-producing
 requests in any 10-minute window. This driver keeps its own tighter internal cooldown (6 errors in 10 minutes)
 so it stays under Bosch's limit rather than finding it, and a self-imposed daily budget (default 800, preference
-`dailyRequestBudget`) that refuses new requests locally once reached. In steady state with the stream healthy,
-expect roughly 40 requests/day - about 4% of the hard quota.
+`dailyRequestBudget`) that refuses new requests locally once reached. When Home Connect does answer 429, the driver
+pauses for the period it states. Token refresh is exempt from both, so a long pause never costs the pairing. In steady state with the stream healthy,
+expect no more than about 40 requests/day - 4% of the hard quota.
+
+## Tests
+
+`groovy driver-test.groovy` runs both drivers against a mock hub (clock, scheduler, HTTP, event stream). It needs
+no hub, network or Home Connect account.
 
 ## bosch-probe.sh
 
